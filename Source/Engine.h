@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "LoopRecorder.h"
+#include "StepSequencer.h"
 #include <array>
 #include <cmath>
 #include <stdexcept>
@@ -8,7 +9,7 @@
 // One instrument call per device buffer.
 class Engine final:public juce::AudioProcessor {
 public:
-    static constexpr int laneCount = 12;
+    static constexpr int laneCount = 8;
     static constexpr int pointCount = 257;
     struct Lane
     {
@@ -30,6 +31,8 @@ public:
     std::atomic<bool> playing{false}, restart{false};
     std::atomic<double> tempo{120};
     LoopRecorder recorder;
+    StepSequencer sequence;
+    std::atomic<bool> panicSequence{false};
 
     Engine():AudioProcessor(BusesProperties().withOutput("Stereo",juce::AudioChannelSet::stereo(),true)){}
     // Only replace the instrument after removing the device audio callback.
@@ -54,13 +57,14 @@ public:
         beat = 0;
     }
     juce::AudioPluginInstance* get()const{return instrument.get();}
-    void prepareToPlay(double rate,int size)override{sampleRate=rate;if(instrument){instrument->setPlayHead(&transport);instrument->setRateAndBufferSizeDetails(rate,size);instrument->prepareToPlay(rate,size);}}
+    void prepareToPlay(double rate,int size)override{sampleRate=rate;sequence.reset();sequenceMidi.ensureSize(4096);if(instrument){instrument->setPlayHead(&transport);instrument->setRateAndBufferSizeDetails(rate,size);instrument->prepareToPlay(rate,size);}}
     void releaseResources()override{recorder.interrupt();if(instrument)instrument->releaseResources();}
     void processBlock(juce::AudioBuffer<float>& buffer,juce::MidiBuffer& midi)override{
         juce::ScopedNoDenormals noDenormals;
         if(!instrument){buffer.clear();midi.clear();return;}
         const auto startRecording = recorder.start(sampleRate);
-        if (restart.exchange(false) || startRecording)
+        const bool restarted = restart.exchange(false) || startRecording;
+        if (restarted)
         {
             beat = 0;
             transportSamples = 0;
@@ -81,6 +85,11 @@ public:
         transport.position.setTimeInSamples(transportSamples);
         transport.position.setIsPlaying(running);
 
+        const double beatsPerSample = bpm / (60 * sampleRate);
+        sequenceMidi.clear();
+        sequence.render(sequenceMidi, beat, beatsPerSample, buffer.getNumSamples(), running,
+                        restarted, panicSequence.exchange(false));
+
         if (running)
         {
             const auto& parameters = instrument->getParameters();
@@ -99,17 +108,23 @@ public:
                 if (std::abs(parameter->getValue() - scaled) > 0.00001f)
                     parameter->setValue(scaled);
             }
-            beat += buffer.getNumSamples() * bpm / (60 * sampleRate);
+            beat += buffer.getNumSamples() * beatsPerSample;
             transportSamples += buffer.getNumSamples();
         }
 
         buffer.clear();
-        instrument->processBlock(buffer,midi);
+        if (!sequenceMidi.isEmpty())
+        {
+            sequenceMidi.addEvents(midi, 0, buffer.getNumSamples(), 0);
+            instrument->processBlock(buffer, sequenceMidi);
+        }
+        else
+            instrument->processBlock(buffer, midi);
         recorder.capture(buffer);
         calls.fetch_add(1,std::memory_order_relaxed);samples.fetch_add((uint64_t)buffer.getNumSamples(),std::memory_order_relaxed);
     }
     std::atomic<uint64_t> calls{0},samples{0};
-    const juce::String getName()const override{return "Curve Pilot autonome prototype 0.2";}
+    const juce::String getName()const override{return "Curve Pilot autonome prototype 0.3";}
     bool isBusesLayoutSupported(const BusesLayout& b)const override{return b.getMainOutputChannelSet()==juce::AudioChannelSet::stereo();}
     bool acceptsMidi()const override{return true;}bool producesMidi()const override{return false;}
     double getTailLengthSeconds()const override{return instrument?instrument->getTailLengthSeconds():0;}
@@ -125,6 +140,7 @@ private:
     };
 
     Transport transport;
+    juce::MidiBuffer sequenceMidi;
     juce::SpinLock curveLock;
     std::array<Lane, laneCount> pending{}, active{};
     unsigned revision = 0, appliedRevision = 0;

@@ -1,27 +1,34 @@
 #include "CurveEditor.h"
 #include "DeviceArea.h"
+#include "SequenceEditor.h"
 using namespace juce;
 
 class Main final:public Component,private Timer {
 public:
     Main():keyboard(keys,MidiKeyboardComponent::horizontalKeyboard){
         formats.addDefaultFormats();
-        for(auto* c:std::initializer_list<Component*>{&title,&status,&metrics,&load,&show,&settings,&panic,&keyboard,&editor,&play,&reset,&record,&discard,&bpm,&bars,&bpmLabel,&barsLabel})addAndMakeVisible(c);
-        title.setText("CURVE PILOT  /  AUTONOME 0.2",dontSendNotification);title.setColour(Label::textColourId,Colour(0xff55d7bd));
+        for(auto* c:std::initializer_list<Component*>{&title,&status,&metrics,&load,&show,&settings,&panic,&keyboard,&editor,&sequenceView,&curves,&notes,&play,&reset,&record,&discard,&bpm,&bars,&bpmLabel,&barsLabel})addAndMakeVisible(c);
+        title.setText("CURVE PILOT  /  AUTONOME 0.3",dontSendNotification);title.setColour(Label::textColourId,Colour(0xff55d7bd));
         addChildComponent(instrumentArea);
         load.onClick = [this] { chooseInstrument(); };
-        show.onClick = [this]
+        show.onClick = [this] { selectView(0); };
+        curves.onClick = [this] { selectView(1); };
+        notes.onClick = [this] { selectView(2); };
+        selectView(2);
+        sequenceView.changed = [this]
         {
-            editor.setVisible(!editor.isVisible());
-            instrumentArea.setVisible(!editor.isVisible());
-            show.setButtonText(editor.isVisible() ? "Instrument" : "Courbes");
+            if (sequenceView.getBars() != lastSequenceBars)
+            {
+                lastSequenceBars = sequenceView.getBars();
+                bars.setValue(lastSequenceBars, dontSendNotification);
+            }
         };
         bpmLabel.setText("Tempo", dontSendNotification);
         barsLabel.setText("Mesures WAV", dontSendNotification);
         bpm.setRange(40, 240, 1);
         bpm.setValue(120);
         bars.setRange(1, 32, 1);
-        bars.setValue(4);
+        bars.setValue(sequenceView.getBars());
         for (auto* slider : {&bpm, &bars})
             slider->setSliderStyle(Slider::IncDecButtons);
         bpm.onValueChange = [this] { engine.tempo.store(bpm.getValue()); };
@@ -35,7 +42,7 @@ public:
         record.onClick = [this] { recordLoop(); };
         discard.onClick = [this] { engine.recorder.discard(); refreshRecording(); };
         refreshRecording();
-        settings.onClick=[this]{openSettings();};panic.onClick=[this]{for(int channel=1;channel<=16;++channel){auto message=MidiMessage::allSoundOff(channel);message.setTimeStamp(Time::getMillisecondCounterHiRes()*.001);player.getMidiMessageCollector().addMessageToQueue(message);}};
+        settings.onClick=[this]{openSettings();};panic.onClick=[this]{engine.panicSequence.store(true);engine.playing.store(false);play.setButtonText("Lecture");for(int channel=1;channel<=16;++channel){auto message=MidiMessage::allSoundOff(channel);message.setTimeStamp(Time::getMillisecondCounterHiRes()*.001);player.getMidiMessageCollector().addMessageToQueue(message);}};
         player.setProcessor(&engine);
         const auto error=devices.initialise(0,2,nullptr,true);
         devices.addAudioCallback(&player);attached=true;
@@ -51,8 +58,10 @@ public:
         auto area = getLocalBounds().reduced(12);
         title.setBounds(area.removeFromTop(28));
         auto deviceBar = area.removeFromTop(36);
-        load.setBounds(deviceBar.removeFromLeft(220).reduced(3));
-        show.setBounds(deviceBar.removeFromLeft(112).reduced(3));
+        load.setBounds(deviceBar.removeFromLeft(195).reduced(3));
+        show.setBounds(deviceBar.removeFromLeft(93).reduced(3));
+        curves.setBounds(deviceBar.removeFromLeft(90).reduced(3));
+        notes.setBounds(deviceBar.removeFromLeft(100).reduced(3));
         settings.setBounds(deviceBar.removeFromLeft(114).reduced(3));
         panic.setBounds(deviceBar.removeFromLeft(120).reduced(3));
         status.setBounds(area.removeFromTop(34));
@@ -68,6 +77,7 @@ public:
         discard.setBounds(transport.removeFromLeft(85).reduced(3));
         keyboard.setBounds(area.removeFromBottom(65).reduced(3));
         editor.setBounds(area.reduced(3));
+        sequenceView.setBounds(area.reduced(3));
         instrumentArea.setBounds(area.reduced(3));
     }
 
@@ -76,13 +86,25 @@ private:
     MidiKeyboardState keys;MidiKeyboardComponent keyboard;
     AudioPluginFormatManager formats;
     CurveEditor editor{engine};
+    SequenceEditor sequenceView{engine.sequence};
     DeviceArea instrumentArea;
     std::unique_ptr<FileChooser> chooser, wavChooser;
     Component::SafePointer<DialogWindow> deviceDialog;
     Label title, status, metrics, bpmLabel, barsLabel;
-    TextButton load{"Charger un instrument VST3"}, show{"Instrument"}, settings{"Audio / MIDI"},
+    TextButton load{"Charger un instrument VST3"}, show{"Instrument"}, curves{"Courbes"}, notes{"Séquence"}, settings{"Audio / MIDI"},
         panic{"Couper les notes"}, play{"Lecture"}, reset{"Début"}, record{"Capturer la boucle"}, discard{"Effacer"};
     Slider bpm, bars;
+    int lastSequenceBars = 1;
+
+    void selectView(int view)
+    {
+        instrumentArea.setVisible(view == 0);
+        editor.setVisible(view == 1);
+        sequenceView.setVisible(view == 2);
+        show.setToggleState(view == 0, dontSendNotification);
+        curves.setToggleState(view == 1, dontSendNotification);
+        notes.setToggleState(view == 2, dontSendNotification);
+    }
 
     void refreshRecording()
     {
@@ -137,7 +159,8 @@ private:
             {
                 engine.playing.store(false);
                 play.setButtonText("Lecture");
-                status.setText("Capture depuis le début. Joue les notes ou utilise l'arpégiateur du VST3.",
+                status.setText(sequenceView.isSequenceEnabled() ? "Capture de la séquence depuis le début."
+                    : "Capture en direct depuis le début.",
                                dontSendNotification);
             }
             else
@@ -216,12 +239,12 @@ private:
 class App final:public JUCEApplication {
     class Window final:public DocumentWindow {
     public:
-        Window():DocumentWindow("Curve Pilot autonome - Prototype 0.2",Colour(0xff101521),DocumentWindow::allButtons){setUsingNativeTitleBar(true);setContentOwned(new Main(),true);setResizable(true,false);setResizeLimits(760,420,3200,2000);centreWithSize(getWidth(),getHeight());setVisible(true);}
+        Window():DocumentWindow("Curve Pilot autonome - Prototype 0.3",Colour(0xff101521),DocumentWindow::allButtons){setUsingNativeTitleBar(true);setContentOwned(new Main(),true);setResizable(true,false);setResizeLimits(760,420,3200,2000);centreWithSize(getWidth(),getHeight());setVisible(true);}
         void closeButtonPressed()override{JUCEApplication::getInstance()->systemRequestedQuit();}
     };
     std::unique_ptr<Window> window;
 public:
-    const String getApplicationName()override{return "Curve Pilot autonome";}const String getApplicationVersion()override{return "0.2.0";}
+    const String getApplicationName()override{return "Curve Pilot autonome";}const String getApplicationVersion()override{return "0.3.0";}
     bool moreThanOneInstanceAllowed()override{return false;}
     void initialise(const String&)override{window=std::make_unique<Window>();}
     void shutdown()override{window.reset();}

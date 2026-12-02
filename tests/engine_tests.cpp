@@ -97,5 +97,44 @@ int main(){
     assert(engine.recorder.arm(48000, 1, 240));
     engine.releaseResources();
     assert(engine.recorder.getState() == LoopRecorder::State::interrupted);
-    std::cout<<"PASS: one instrument call per complete buffer (64..1024), unchanged MIDI offset, stereo audio, prepare/release, silence when unloaded\n";
+    StepSequencer sequencer;
+    StepSequencer::Pattern pattern;
+    pattern.bars = 3;
+    pattern.steps[0] = {true, 64, 90, 50, 100, 2, 0};
+    pattern.steps[1] = {true, 67, 110, 100, 100, 1, 2};
+    pattern.steps[2] = {true, 72, 100, 100, 0, 1, 0};
+    sequencer.setPattern(pattern);
+    juce::MidiBuffer events;
+    sequencer.render(events, 0, .001, 125, true, true, false);
+    auto event = events.begin();
+    assert((*event).samplePosition == 0 && (*event).getMessage().getNoteNumber() == 64
+           && (*event).getMessage().isNoteOn());
+    ++event;
+    assert((*event).samplePosition == 63 && (*event).getMessage().isNoteOff());
+    ++event;
+    assert(event == events.end());
+
+    events.clear();
+    sequencer.render(events, .125, .001, 25, true, false, false);
+    assert(events.getNumEvents() == 1 && (*events.begin()).samplePosition == 0
+           && (*events.begin()).getMessage().isNoteOn());
+    events.clear();
+    sequencer.render(events, .15, .001, 100, false, false, false);
+    assert(events.getNumEvents() == 1 && (*events.begin()).getMessage().isNoteOff());
+
+    events.clear();
+    sequencer.render(events, .25, .001, 500, true, false, false);
+    assert(events.isEmpty());
+    sequencer.render(events, 12.25, .001, 250, true, false, false);
+    assert(events.getNumEvents() == 1 && (*events.begin()).getMessage().getNoteNumber() == 67);
+
+    engine.recorder.discard();
+    engine.prepareToPlay(48000, 512);
+    engine.sequence.setPattern(pattern);
+    assert(engine.recorder.arm(48000, 3, 120));
+    const auto priorNotes = observed->notes;
+    midi.clear();
+    engine.processBlock(audio, midi);
+    assert(observed->notes == priorNotes + 1 && observed->noteOffset == 0 && observed->lastSize == 512);
+    std::cout<<"PASS: one instrument call per complete buffer (64..1024), unchanged MIDI offset, stereo audio, prepare/release, silence when unloaded, note sequencing and WAV capture\n";
 }
